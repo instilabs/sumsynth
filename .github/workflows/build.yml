@@ -35,7 +35,7 @@ jobs:
             validator: Linux
             validator_sha256: c01c49d8063965c4c2dea8324468336768f5c9139e0b1caebde14c2400b55352
           - platform: macos-arm64
-            os: macos-26
+            os: macos-15
             validator: macOS
             validator_sha256: 3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f
           - platform: windows-x64
