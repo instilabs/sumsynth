@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Build and validate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      publish_preview:
+        description: Publish the version on main as a GitHub prerelease
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: sumsynth-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+            validator: Linux
+            validator_sha256: c01c49d8063965c4c2dea8324468336768f5c9139e0b1caebde14c2400b55352
+          - platform: macos-arm64
+            os: macos-26
+            validator: macOS
+            validator_sha256: 3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f
+          - platform: windows-x64
+            os: windows-2022
+            validator: Windows
+            validator_sha256: c08e61ce3b96db41636f8ec7e76f4c7e2c13ebdac7fa1b5a1f52b4f32ec715ab
+    defaults:
+      run:
+        shell: bash
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux build and display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
+            libxrandr-dev libxrender-dev libgl1-mesa-dev xvfb xauth
+      - name: Configure
+        run: |
+          extra=()
+          case "$RUNNER_OS" in
+            macOS) extra+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0);;
+            Windows) extra+=(-A x64);;
+          esac
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "${extra[@]}"
+      - name: Build and test
+        run: |
+          cmake --build build --config Release
+          ctest --test-dir build -C Release --output-on-failure
+      - name: Install pinned pluginval
+        env:
+          VALIDATOR: ${{ matrix.validator }}
+          EXPECTED_SHA: ${{ matrix.validator_sha256 }}
+        run: |
+          mkdir -p validator
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_${VALIDATOR}.zip" \
+            -o validator/pluginval.zip
+          python3 -c 'import hashlib, os, pathlib, sys; sys.exit(hashlib.sha256(pathlib.Path("validator/pluginval.zip").read_bytes()).hexdigest() != os.environ["EXPECTED_SHA"])'
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            ditto -x -k validator/pluginval.zip validator
+          else
+            (cd validator && cmake -E tar xf pluginval.zip)
+          fi
+      - name: Validate VST3
+        run: |
+          vst="$PWD/build/Sumsynth_artefacts/Release/VST3/Sumsynth.vst3"
+          test -d "$vst"
+          case "$RUNNER_OS" in
+            Linux)
+              chmod +x validator/pluginval
+              xvfb-run -a validator/pluginval --strictness-level 5 --validate "$vst"
+              ;;
+            macOS) validator/pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --validate "$vst";;
+            Windows) validator/pluginval.exe --strictness-level 5 --validate "$(cygpath -w "$vst")";;
+          esac
+      - name: Validate AU
+        if: runner.os == 'macOS'
+        run: |
+          installed="$HOME/Library/Audio/Plug-Ins/Components"
+          mkdir -p "$installed"
+          ditto build/Sumsynth_artefacts/Release/AU/Sumsynth.component "$installed/Sumsynth.component"
+          component="$installed/Sumsynth.component"
+          /usr/libexec/PlistBuddy -c 'Print :AudioComponents:0' "$component/Contents/Info.plist"
+          # The built-in registrar may already be running with the old component list.
+          killall -9 AudioComponentRegistrar 2>/tmp/sumsynth-registrar.log || true
+          for attempt in {1..10}; do
+            if auval -a > "$RUNNER_TEMP/auval-components.txt" &&
+               grep -Eq 'aumu[[:space:]]+SmSy[[:space:]]+InLb' "$RUNNER_TEMP/auval-components.txt"; then
+              break
+            fi
+            sleep 2
+          done
+          grep -E 'aumu[[:space:]]+SmSy[[:space:]]+InLb' "$RUNNER_TEMP/auval-components.txt"
+          auval -v aumu SmSy InLb
+      - name: Package and inspect bundle contents
+        run: |
+          mkdir -p "$PWD/dist"
+          dest="$PWD/dist"
+          cd build/Sumsynth_artefacts/Release
+          case "$RUNNER_OS" in
+            Linux)
+              test -s VST3/Sumsynth.vst3/Contents/x86_64-linux/Sumsynth.so
+              test -x Standalone/Sumsynth
+              tar -C VST3 -czf "$dest/sumsynth-${PLATFORM}-vst3.tar.gz" Sumsynth.vst3
+              tar -C Standalone -czf "$dest/sumsynth-${PLATFORM}-standalone.tar.gz" Sumsynth
+              ;;
+            macOS)
+              for binary in VST3/Sumsynth.vst3 AU/Sumsynth.component Standalone/Sumsynth.app; do
+                lipo "$binary/Contents/MacOS/Sumsynth" -verify_arch arm64
+              done
+              ditto -c -k --sequesterRsrc --keepParent VST3/Sumsynth.vst3 "$dest/sumsynth-${PLATFORM}-vst3.zip"
+              ditto -c -k --sequesterRsrc --keepParent AU/Sumsynth.component "$dest/sumsynth-${PLATFORM}-au.zip"
+              ditto -c -k --sequesterRsrc --keepParent Standalone/Sumsynth.app "$dest/sumsynth-${PLATFORM}-standalone.zip"
+              ;;
+            Windows)
+              test -s VST3/Sumsynth.vst3/Contents/x86_64-win/Sumsynth.vst3
+              test -s Standalone/Sumsynth.exe
+              (cd VST3 && cmake -E tar cf "$dest/sumsynth-${PLATFORM}-vst3.zip" --format=zip Sumsynth.vst3)
+              (cd Standalone && cmake -E tar cf "$dest/sumsynth-${PLATFORM}-standalone.zip" --format=zip Sumsynth.exe)
+              ;;
+          esac
+          for archive in "$dest"/*; do cmake -E tar tf "$archive"; done
+      - name: Package corresponding source (with pinned JUCE)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p source/sumsynth/vendor/JUCE
+          git archive HEAD | tar -x -C source/sumsynth
+          cp -a build/_deps/juce-src/. source/sumsynth/vendor/JUCE/
+          test -s source/sumsynth/vendor/JUCE/LICENSE.md
+          tar -C source -czf dist/sumsynth-source.tar.gz sumsynth
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sumsynth-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish tag release
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_preview)
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check version and main
+        id: version
+        run: |
+          expected="v$(sed -nE 's/^project\(Sumsynth VERSION ([0-9.]+) .*/\1/p' CMakeLists.txt)"
+          [[ "$expected" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "$expected"
+          else
+            test "$GITHUB_REF" = refs/heads/main
+            test "$GITHUB_SHA" = "$(git rev-parse origin/main)"
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          echo "tag=$expected" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish validated bundles and corresponding source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 8
+          (cd dist && sha256sum sumsynth-* > SHA256SUMS.txt)
+          tag_args=(--verify-tag)
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            existing=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}" || true)
+            if [[ -z "$existing" ]]; then tag_args=(--target "$GITHUB_SHA"); else test "$existing" = "$GITHUB_SHA"; fi
+          fi
+          gh release create "$TAG" "${tag_args[@]}" --prerelease --title "Sumsynth $TAG" \
+            --notes 'Preview builds. See README for install steps and test limits. macOS is Apple silicon. These builds are not vendor-signed or notarized.' \
+            dist/*
