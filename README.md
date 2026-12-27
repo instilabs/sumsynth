@@ -23,6 +23,12 @@ Once a build is published, download the archive for your platform from [GitHub R
 
 Copy the entire `.vst3` or `.component` bundle, then rescan plugins in your DAW. Load **Sumsynth** as an instrument on a MIDI track. On Linux, the app and plugin need the standard ALSA and X11 runtime libraries. In a standalone build, choose an audio output and enable any external MIDI input from the settings menu.
 
+On macOS, browser-downloaded, unsigned and unnotarized plugins may trigger Gatekeeper's "is damaged and can't be opened" warning. After installing, run this in Terminal (adjust the paths if needed), then rescan in your host:
+
+```sh
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/Sumsynth.component ~/Library/Audio/Plug-Ins/VST3/Sumsynth.vst3
+```
+
 ## Build from source
 
 Use CMake 3.22+ and a C++17 compiler (Xcode Command Line Tools on macOS, Visual Studio with Desktop C++ on Windows). CMake fetches the pinned JUCE source. On Ubuntu install the build dependencies first:
