@@ -1,4 +1,5 @@
 # sumsynth
+
 Build a sound one sine wave at a time. Sumsynth is an additive instrument with a model waveform, the actual output waveform, and a live FFT spectrum. You can use it as a plugin or open the standalone app.
 
 ## A two-minute lesson
